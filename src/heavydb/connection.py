@@ -8,6 +8,7 @@ Connect to an HeavyDB database.
 import ssl
 from collections import namedtuple
 from sqlalchemy.engine.url import make_url
+from thrift.Thrift import TApplicationException
 from thrift.protocol import TBinaryProtocol, TJSONProtocol
 from thrift.transport import TSocket, TSSLSocket, THttpClient, TTransport
 from thrift.transport.TSocket import TTransportException
@@ -16,7 +17,11 @@ from heavydb.thrift.Heavy import Client
 from heavydb.thrift.ttypes import TDBException
 
 from .cursor import Cursor
-from .exceptions import _translate_exception, OperationalError
+from .exceptions import (
+    _translate_exception,
+    OperationalError,
+    NotSupportedError,
+)
 
 from ._samlutils import get_saml_response
 
@@ -169,6 +174,25 @@ def _parse_uri(uri):
         bin_cert_validate,
         bin_ca_certs,
     )
+
+
+def _check_unknown_method(e, endpoint):
+    """Re-raise thrift UNKNOWN_METHOD errors as NotSupportedError.
+
+    Older servers do not implement every endpoint in heavy.thrift;
+    translate the generic thrift failure into actionable guidance.
+    """
+    if isinstance(e, TApplicationException) and (
+        e.type == TApplicationException.UNKNOWN_METHOD
+    ):
+        raise NotSupportedError(
+            "The server does not implement the '{}' endpoint. "
+            "Upgrade the HeavyDB server to a version shipping this "
+            "endpoint (see heavy.thrift).".format(endpoint)
+        ) from e
+    if isinstance(e, TDBException):
+        raise _translate_exception(e) from e
+    raise e
 
 
 class Connection:
@@ -431,3 +455,357 @@ class Connection:
         """
         if self._rbc is not None:
             self._rbc.register()
+
+    _PANDAS_TO_SQL_TYPES = {
+        'int64': 'BIGINT',
+        'int32': 'INTEGER',
+        'int16': 'SMALLINT',
+        'int8': 'TINYINT',
+        'Int64': 'BIGINT',
+        'Int32': 'INTEGER',
+        'Int16': 'SMALLINT',
+        'Int8': 'TINYINT',
+        'float64': 'DOUBLE',
+        'float32': 'FLOAT',
+        'bool': 'BOOLEAN',
+        'boolean': 'BOOLEAN',
+        'datetime64[ns]': 'TIMESTAMP',
+        'datetime64[us]': 'TIMESTAMP',
+        'date32[day][pyarrow]': 'DATE',
+        'str': 'TEXT',
+        'string': 'TEXT',
+    }
+
+    _SHAPETYPE_TO_GEO_SQL = {
+        'Point': 'POINT',
+        'MultiPoint': 'MULTIPOINT',
+        'LineString': 'LINESTRING',
+        'MultiLineString': 'MULTILINESTRING',
+        'Polygon': 'POLYGON',
+        'MultiPolygon': 'MULTIPOLYGON',
+    }
+
+    def select_ipc_arrow(self, query, device_type='cpu', first_n=-1):
+        """Execute a SQL query and return the result as a pyarrow.Table.
+
+        Uses the ``sql_execute_df`` thrift endpoint with WIRE transport,
+        so no shared-memory segment or GPU access is required: the arrow
+        IPC stream is transferred inline in the thrift response.
+
+        Geometry columns are returned as ``binary`` columns of WKB
+        tagged with the ``geoarrow.wkb`` Arrow extension
+        (``ARROW:extension:name`` field metadata). Requires a server
+        build that supports geo Arrow results.
+
+        Parameters
+        ----------
+        query: str
+            A SQL SELECT statement
+        device_type: {'cpu', 'gpu'}
+            Where the server materializes the arrow result. ``'gpu'``
+            requires a GPU-enabled server build; geometry columns are
+            only materialized on CPU, so ``'cpu'`` is the safe default.
+        first_n: int
+            If positive, limit the result to this many rows
+            (-1 = no limit)
+
+        Returns
+        -------
+        table: pyarrow.Table
+
+        Examples
+        --------
+        >>> con.select_ipc_arrow('SELECT * FROM my_table LIMIT 10')
+        pyarrow.Table
+        ...
+        """
+        from heavydb.common.ttypes import TDeviceType
+        from heavydb.thrift.ttypes import TArrowTransport
+        from ._arrow import ipc_stream_to_table
+
+        try:
+            device = TDeviceType._NAMES_TO_VALUES[device_type.upper()]
+        except KeyError:
+            raise ValueError(
+                "device_type must be 'cpu' or 'gpu', got "
+                "{!r}".format(device_type)
+            )
+        try:
+            result = self._client.sql_execute_df(
+                self._session,
+                query,
+                device,
+                0,
+                first_n,
+                TArrowTransport.WIRE,
+            )
+        except (TDBException, TApplicationException) as e:
+            _check_unknown_method(e, 'sql_execute_df')
+        return ipc_stream_to_table(result.df_buffer)
+
+    def query(self, sql, device_type='cpu', first_n=-1):
+        """Execute a SELECT and return the result as a pandas.DataFrame.
+
+        Shorthand for ``select_ipc_arrow(...).to_pandas()``. Geometry
+        columns come back as WKB ``bytes`` tagged with the
+        ``geoarrow.wkb`` Arrow extension — use :meth:`query_geo` to get
+        them decoded into a GeoDataFrame.
+
+        Parameters
+        ----------
+        sql: str
+            A SQL SELECT statement
+        device_type: {'cpu', 'gpu'}
+            Where the server materializes the arrow result.
+        first_n: int
+            If positive, limit the result to this many rows.
+
+        Returns
+        -------
+        pandas.DataFrame
+        """
+        return self.select_ipc_arrow(
+            sql, device_type=device_type, first_n=first_n
+        ).to_pandas()
+
+    def query_geo(self, operation, geometry=None, device_type='cpu'):
+        """Execute a SELECT and return the result as a GeoDataFrame.
+
+        Geometry columns arrive in the Arrow result as WKB-encoded
+        binary tagged with the ``geoarrow.wkb`` extension, and are
+        converted to a shapely-backed GeoSeries.
+
+        Parameters
+        ----------
+        operation: str
+            A SQL SELECT statement
+        geometry: str, optional
+            Name of the column to use as the GeoDataFrame's active
+            geometry. Inferred automatically when the result has exactly
+            one geometry column; required when it has several.
+        device_type: {'cpu'}
+            Geometry columns are only materialized on CPU.
+
+        Returns
+        -------
+        gdf: geopandas.GeoDataFrame
+
+        Examples
+        --------
+        >>> con.query_geo('SELECT name, geom FROM cities LIMIT 10')
+        """
+        try:
+            import geopandas
+        except ImportError:
+            raise ImportError(
+                "The 'geopandas' package is required for `query_geo`"
+            )
+
+        table = self.select_ipc_arrow(operation, device_type=device_type)
+        geo_col_names = [
+            f.name
+            for f in table.schema
+            if f.metadata and f.metadata.get(b'ARROW:extension:name')
+            == b'geoarrow.wkb'
+        ]
+        if geometry is None:
+            if len(geo_col_names) != 1:
+                raise ValueError(
+                    "Expected exactly one geometry column in the result, "
+                    "got {!r}; pass geometry= to pick one".format(geo_col_names)
+                )
+            geometry = geo_col_names[0]
+        elif geometry not in geo_col_names:
+            raise ValueError(
+                "{!r} is not a geometry column in the result {!r}".format(
+                    geometry, geo_col_names
+                )
+            )
+
+        df = table.to_pandas()
+        df[geometry] = geopandas.GeoSeries.from_wkb(
+            df[geometry].map(
+                lambda v: bytes(v) if isinstance(v, (bytearray, memoryview))
+                else v
+            )
+        )
+        return geopandas.GeoDataFrame(df, geometry=geometry)
+
+    def load_table_arrow(self, table_name, data):
+        """Load arrow data into an existing table.
+
+        Serializes ``data`` to an in-memory Arrow IPC stream and passes
+        it to the ``load_table_binary_arrow`` endpoint. Column order (or
+        column names) must match the target table.
+
+        Parameters
+        ----------
+        table_name: str
+            Name of an existing table
+        data: pyarrow.Table, pyarrow.RecordBatch, iterable of
+            RecordBatch, or pandas.DataFrame
+            Rows to append. Two server-side constraints apply:
+
+            - the stream must contain exactly one record batch, so
+              chunks are combined client-side; very large inputs may
+              hit memory or thrift message size limits.
+            - arrow column types must match the table types exactly
+              (``int32`` for INTEGER, ``int64`` for BIGINT, ``float``
+              for FLOAT, ``double`` for DOUBLE, ``string`` for TEXT,
+              ``timestamp`` for TIMESTAMP, ...). pandas integer columns
+              become ``int64`` and therefore only load into BIGINT
+              columns; use ``table.cast()`` to convert.
+            - geometry columns accept a ``binary`` column of raw WKB
+              (the ``geoarrow.wkb`` encoding), requiring a server build
+              with WKB geo import support.
+
+        Examples
+        --------
+        >>> import pyarrow as pa
+        >>> table = pa.table({'a': [1, 2, 3], 'b': ['x', 'y', 'z']})
+        >>> con.load_table_arrow('my_table', table)
+        """
+        from ._arrow import table_to_ipc_stream
+
+        stream = table_to_ipc_stream(data)
+        try:
+            self._client.load_table_binary_arrow(
+                self._session, table_name, stream, False
+            )
+        except (TDBException, TApplicationException) as e:
+            _check_unknown_method(e, 'load_table_binary_arrow')
+
+    def load_geodataframe(self, table_name, gdf, geometry=None, create=False):
+        """Load a GeoDataFrame into a table.
+
+        The geometry column is serialized as a binary Arrow column of
+        WKB tagged with the ``geoarrow.wkb`` extension; the server
+        decodes it directly into physical geo columns, so no precision
+        is lost to a WKT text round-trip.
+
+        Parameters
+        ----------
+        table_name: str
+            Target table. With ``create=False`` (default) it must exist
+            and its column order must match the frame's — the same
+            contract as :meth:`load_table_arrow`.
+        gdf: geopandas.GeoDataFrame
+            Rows to append. The geometry should already be in the
+            table column's declared SRID; WKB carries no CRS.
+        geometry: str, optional
+            Name of the geometry column. Defaults to the GeoDataFrame's
+            active geometry column.
+        create: bool
+            When True, create the table first via
+            :meth:`create_geotable` (inferred schema, SRID from
+            ``gdf.crs``).
+
+        Examples
+        --------
+        >>> con.load_geodataframe('cities', gdf, create=True)
+        """
+        try:
+            import shapely
+        except ImportError:
+            raise ImportError(
+                "The 'shapely' package is required for `load_geodataframe`"
+            )
+        import pyarrow as pa
+
+        geom_name = geometry if geometry is not None else gdf.geometry.name
+        if create:
+            self.create_geotable(table_name, gdf, geometry=geom_name)
+        wkb = shapely.to_wkb(gdf[geom_name], hex=False, include_srid=False)
+        wkb_arr = pa.array(
+            [bytes(v) if v is not None else None for v in wkb],
+            type=pa.binary(),
+        )
+        field = pa.field(
+            geom_name,
+            pa.binary(),
+            nullable=True,
+            metadata={b'ARROW:extension:name': b'geoarrow.wkb'},
+        )
+
+        frame = gdf.drop(columns=[geom_name])
+        table = pa.Table.from_pandas(frame, preserve_index=False)
+        pos = list(gdf.columns).index(geom_name)
+        table = table.add_column(pos, field, wkb_arr)
+        self.load_table_arrow(table_name, table)
+
+    def create_geotable(self,
+                        table_name,
+                        gdf,
+                        geometry=None,
+                        srid=None,
+                        if_not_exists=True):
+        """Create a table with a schema inferred from a GeoDataFrame.
+
+        Pandas dtypes map to SQL types (int64 → BIGINT, float64 →
+        DOUBLE, object → TEXT, datetime64 → TIMESTAMP, ...). The
+        geometry column becomes ``GEOMETRY(<type>,<srid>) ENCODING
+        COMPRESSED(32)``, with the geo type inferred from the frame's
+        ``geom_type`` and the SRID from ``gdf.crs`` or ``srid=``.
+
+        Parameters
+        ----------
+        table_name: str
+            Table to create.
+        gdf: geopandas.GeoDataFrame (or DataFrame + ``geometry=``)
+            Source of the column schema; no rows are loaded.
+        geometry: str, optional
+            Name of the geometry column. Defaults to the frame's
+            active geometry column.
+        srid: int, optional
+            SRID for the geometry column. Defaults to ``gdf.crs``
+            (converted to EPSG) or 4326.
+        if_not_exists: bool
+            Emit ``IF NOT EXISTS``. Default True.
+        """
+        geom_name = geometry if geometry is not None else gdf.geometry.name
+        if srid is None:
+            crs = getattr(gdf, 'crs', None)
+            srid = crs.to_epsg() if crs is not None else 4326
+
+        geom_types = {
+            g.geom_type for g in gdf[geom_name] if g is not None
+        }
+        if len(geom_types) != 1:
+            raise ValueError(
+                "create_geotable needs a single geometry type, found "
+                "{!r}; split the frame or cast geometries first".format(
+                    sorted(geom_types)
+                )
+            )
+        geo_sql_type = self._SHAPETYPE_TO_GEO_SQL[geom_types.pop()]
+
+        def quote_ident(name):
+            return '"{}"'.format(str(name).replace('"', '""'))
+
+        col_defs = []
+        for col in gdf.columns:
+            if col == geom_name:
+                col_defs.append(
+                    '{} GEOMETRY({},{}) ENCODING COMPRESSED(32)'.format(
+                        quote_ident(col), geo_sql_type, srid
+                    )
+                )
+                continue
+            dtype = str(gdf[col].dtype)
+            sql_type = self._PANDAS_TO_SQL_TYPES.get(dtype)
+            if sql_type is None:
+                if gdf[col].dtype == object:
+                    sql_type = 'TEXT'
+                else:
+                    raise TypeError(
+                        "Cannot map pandas dtype {!r} of column {!r} "
+                        "to a SQL type".format(dtype, col)
+                    )
+            col_defs.append('{} {}'.format(quote_ident(col), sql_type))
+
+        ine = 'IF NOT EXISTS ' if if_not_exists else ''
+        self.execute(
+            'CREATE TABLE {}{} ({})'.format(
+                ine, quote_ident(table_name), ', '.join(col_defs)
+            )
+        )

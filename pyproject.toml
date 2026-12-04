@@ -32,6 +32,16 @@ rbc = [
     "rbc-project >=0.7.3"
 ]
 
+arrow = [
+    "pyarrow"
+]
+
+geo = [
+    "pyheavydb[arrow]",
+    "geopandas",
+    "shapely"
+]
+
 doc = [
     "sphinx",
     "numpydoc",
