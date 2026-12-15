@@ -36,6 +36,12 @@ arrow = [
     "pyarrow"
 ]
 
+geo = [
+    "pyheavydb[arrow]",
+    "geopandas",
+    "shapely"
+]
+
 doc = [
     "sphinx",
     "numpydoc",
