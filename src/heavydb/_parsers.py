@@ -9,6 +9,7 @@ import datetime
 from collections import namedtuple
 from sqlalchemy import text
 import heavydb.common.ttypes as T
+from .dtypes import TypeCode
 from ._utils import seconds_to_time, datetime_in_precisions
 
 Description = namedtuple(
@@ -136,11 +137,11 @@ def _extract_description(row_desc):
     return [
         Description(
             col.col_name,
-            col.col_type.type,
+            TypeCode(_thrift_values_to_types[col.col_type.type]),
             None,
             None,
-            None,
-            None,
+            col.col_type.precision,
+            col.col_type.scale,
             col.col_type.nullable,
         )
         for col in row_desc
