@@ -74,6 +74,75 @@ class TestConnect:
             )
 
 
+class TestConvenienceApi:
+    """Server-free tests for the metadata/render convenience methods."""
+
+    def _connect(self, mocker, mock_client):
+        mocker.patch('heavydb.connection.TSocket')
+        mock_client.return_value.get_version.return_value = '5.0'
+        return connect(
+            user='user',
+            password='pass',
+            host=heavydb_host,
+            dbname='heavyai',
+        )
+
+    def test_get_tables(self, mocker, mock_client):
+        mock_client.return_value.get_tables.return_value = ['t1', 't2']
+        conn = self._connect(mocker, mock_client)
+        assert conn.get_tables() == ['t1', 't2']
+        mock_client.return_value.get_tables.assert_called_once_with(
+            conn._session
+        )
+
+    def test_get_table_details(self, mocker, mock_client):
+        from heavydb.thrift.ttypes import TTableDetails, TColumnType
+        from heavydb.common.ttypes import (
+            TTypeInfo,
+            TDatumType,
+            TEncodingType,
+        )
+
+        mock_client.return_value.get_table_details.return_value = (
+            TTableDetails(
+                row_desc=[
+                    TColumnType(
+                        col_name='x',
+                        col_type=TTypeInfo(
+                            type=TDatumType.INT,
+                            encoding=TEncodingType.NONE,
+                            nullable=True,
+                            is_array=False,
+                            precision=10,
+                            scale=0,
+                            comp_param=0,
+                        ),
+                    ),
+                ]
+            )
+        )
+        conn = self._connect(mocker, mock_client)
+        details = conn.get_table_details('my_table')
+        mock_client.return_value.get_table_details.assert_called_once_with(
+            conn._session, 'my_table'
+        )
+        assert details[0].name == 'x'
+        assert details[0].type == 'INT'
+        assert details[0].nullable is True
+
+    def test_render_vega(self, mocker, mock_client):
+        sentinel = object()
+        mock_client.return_value.render_vega.return_value = sentinel
+        conn = self._connect(mocker, mock_client)
+        result = conn.render_vega({'width': 256, 'height': 256})
+        assert result is sentinel
+        args = mock_client.return_value.render_vega.call_args[0]
+        assert args[0] is conn._session
+        # dict input is serialized to a JSON string
+        assert '"width": 256' in args[2]
+        assert args[3] == 1  # default compression level
+
+
 class TestURI:
     def test_parse_uri(self):
         uri = (

@@ -382,6 +382,79 @@ class Connection:
         """
         return None
 
+    def get_tables(self):
+        """Return a list of table names visible to the session."""
+        try:
+            return self._client.get_tables(self._session)
+        except TDBException as e:
+            raise _translate_exception(e) from e
+
+    def get_table_details(self, table_name):
+        """Return the column metadata for ``table_name``.
+
+        Parameters
+        ----------
+        table_name: str
+
+        Returns
+        -------
+        details: list[ColumnDetails]
+            A list of namedtuples with the fields
+            ``(name, type, nullable, precision, scale, comp_param,
+            encoding, is_array, comment)``.
+        """
+        from ._parsers import _extract_column_details
+
+        try:
+            details = self._client.get_table_details(
+                self._session, table_name
+            )
+        except TDBException as e:
+            raise _translate_exception(e) from e
+        return _extract_column_details(details.row_desc)
+
+    def render_vega(self, vega, compression_level=1, widget_id=0):
+        """Render a Vega specification via backend rendering.
+
+        Parameters
+        ----------
+        vega: str or dict
+            The Vega document (JSON string or dict). See
+            https://github.com/heavyai/heavydb for the render Vega spec.
+        compression_level: int
+            PNG compression level for the rendered image, 0-9.
+        widget_id: int
+            Namespaces the server-side render cache entry; irrelevant
+            for one-off renders. Default 0.
+
+        Returns
+        -------
+        result: heavydb.thrift.ttypes.TRenderResult
+            The rendered result. ``result.image`` holds the PNG bytes;
+            ``result.execution_time_ms`` / ``result.render_time_ms`` /
+            ``result.total_time_ms`` carry server-side timings.
+
+        Notes
+        -----
+        Requires a server build with backend rendering enabled
+        (``--rendering``); servers built without a renderer reject the
+        call with a TDBException.
+        """
+        import json
+        import secrets
+
+        vega_json = vega if isinstance(vega, str) else json.dumps(vega)
+        try:
+            return self._client.render_vega(
+                self._session,
+                widget_id,
+                vega_json,
+                compression_level,
+                secrets.token_hex(8),
+            )
+        except TDBException as e:
+            raise _translate_exception(e) from e
+
     def execute(self, operation, parameters=None):
         """Execute a SQL statement
 
