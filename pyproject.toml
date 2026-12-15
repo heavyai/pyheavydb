@@ -32,6 +32,10 @@ rbc = [
     "rbc-project >=0.7.3"
 ]
 
+arrow = [
+    "pyarrow"
+]
+
 doc = [
     "sphinx",
     "numpydoc",

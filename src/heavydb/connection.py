@@ -8,6 +8,7 @@ Connect to an HeavyDB database.
 import ssl
 from collections import namedtuple
 from sqlalchemy.engine.url import make_url
+from thrift.Thrift import TApplicationException
 from thrift.protocol import TBinaryProtocol, TJSONProtocol
 from thrift.transport import TSocket, TSSLSocket, THttpClient, TTransport
 from thrift.transport.TSocket import TTransportException
@@ -16,7 +17,11 @@ from heavydb.thrift.Heavy import Client
 from heavydb.thrift.ttypes import TDBException
 
 from .cursor import Cursor
-from .exceptions import _translate_exception, OperationalError
+from .exceptions import (
+    _translate_exception,
+    OperationalError,
+    NotSupportedError,
+)
 
 from ._samlutils import get_saml_response
 
@@ -169,6 +174,25 @@ def _parse_uri(uri):
         bin_cert_validate,
         bin_ca_certs,
     )
+
+
+def _check_unknown_method(e, endpoint):
+    """Re-raise thrift UNKNOWN_METHOD errors as NotSupportedError.
+
+    Older servers do not implement every endpoint in heavy.thrift;
+    translate the generic thrift failure into actionable guidance.
+    """
+    if isinstance(e, TApplicationException) and (
+        e.type == TApplicationException.UNKNOWN_METHOD
+    ):
+        raise NotSupportedError(
+            "The server does not implement the '{}' endpoint. "
+            "Upgrade the HeavyDB server to a version shipping this "
+            "endpoint (see heavy.thrift).".format(endpoint)
+        ) from e
+    if isinstance(e, TDBException):
+        raise _translate_exception(e) from e
+    raise e
 
 
 class Connection:
@@ -431,3 +455,126 @@ class Connection:
         """
         if self._rbc is not None:
             self._rbc.register()
+
+    def select_ipc_arrow(self, query, device_type='cpu', first_n=-1):
+        """Execute a SQL query and return the result as a pyarrow.Table.
+
+        Uses the ``sql_execute_df`` thrift endpoint with WIRE transport,
+        so no shared-memory segment or GPU access is required: the arrow
+        IPC stream is transferred inline in the thrift response.
+
+        On servers whose Arrow result sets encode geometry as WKB,
+        geometry columns arrive as ``binary`` columns tagged with the
+        ``geoarrow.wkb`` Arrow extension (``ARROW:extension:name``
+        field metadata); on stock servers they arrive per server
+        defaults.
+
+        Parameters
+        ----------
+        query: str
+            A SQL SELECT statement
+        device_type: {'cpu', 'gpu'}
+            Where the server materializes the arrow result. ``'gpu'``
+            requires a GPU-enabled server build; geometry columns are
+            only materialized on CPU, so ``'cpu'`` is the safe default.
+        first_n: int
+            If positive, limit the result to this many rows
+            (-1 = no limit)
+
+        Returns
+        -------
+        table: pyarrow.Table
+
+        Examples
+        --------
+        >>> con.select_ipc_arrow('SELECT * FROM my_table LIMIT 10')
+        pyarrow.Table
+        ...
+        """
+        from heavydb.common.ttypes import TDeviceType
+        from heavydb.thrift.ttypes import TArrowTransport
+        from ._arrow import ipc_stream_to_table
+
+        try:
+            device = TDeviceType._NAMES_TO_VALUES[device_type.upper()]
+        except KeyError:
+            raise ValueError(
+                "device_type must be 'cpu' or 'gpu', got "
+                "{!r}".format(device_type)
+            )
+        try:
+            result = self._client.sql_execute_df(
+                self._session,
+                query,
+                device,
+                0,
+                first_n,
+                TArrowTransport.WIRE,
+            )
+        except (TDBException, TApplicationException) as e:
+            _check_unknown_method(e, 'sql_execute_df')
+        return ipc_stream_to_table(result.df_buffer)
+
+    def query(self, sql, device_type='cpu', first_n=-1):
+        """Execute a SELECT and return the result as a pandas.DataFrame.
+
+        Shorthand for ``select_ipc_arrow(...).to_pandas()``.
+
+        Parameters
+        ----------
+        sql: str
+            A SQL SELECT statement
+        device_type: {'cpu', 'gpu'}
+            Where the server materializes the arrow result.
+        first_n: int
+            If positive, limit the result to this many rows.
+
+        Returns
+        -------
+        pandas.DataFrame
+        """
+        return self.select_ipc_arrow(
+            sql, device_type=device_type, first_n=first_n
+        ).to_pandas()
+
+    def load_table_arrow(self, table_name, data):
+        """Load arrow data into an existing table.
+
+        Serializes ``data`` to an in-memory Arrow IPC stream and passes
+        it to the ``load_table_binary_arrow`` endpoint. Column order (or
+        column names) must match the target table.
+
+        Parameters
+        ----------
+        table_name: str
+            Name of an existing table
+        data: pyarrow.Table, pyarrow.RecordBatch, iterable of
+            RecordBatch, or pandas.DataFrame
+            Rows to append. Two server-side constraints apply:
+
+            - the stream must contain exactly one record batch, so
+              chunks are combined client-side; very large inputs may
+              hit memory or thrift message size limits.
+            - arrow column types must match the table types exactly
+              (``int32`` for INTEGER, ``int64`` for BIGINT, ``float``
+              for FLOAT, ``double`` for DOUBLE, ``string`` for TEXT,
+              ``timestamp`` for TIMESTAMP, ...). pandas integer columns
+              become ``int64`` and therefore only load into BIGINT
+              columns; use ``table.cast()`` to convert.
+
+        Examples
+        --------
+        >>> import pyarrow as pa
+        >>> table = pa.table({'a': [1, 2, 3], 'b': ['x', 'y', 'z']})
+        >>> con.load_table_arrow('my_table', table)
+        """
+        from ._arrow import table_to_ipc_stream
+
+        stream = table_to_ipc_stream(data)
+        try:
+            self._client.load_table_binary_arrow(
+                self._session, table_name, stream, False
+            )
+        except (TDBException, TApplicationException) as e:
+            _check_unknown_method(e, 'load_table_binary_arrow')
+
