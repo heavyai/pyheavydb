@@ -16,6 +16,10 @@ class DataType:
         self._matches = set(matches)
 
     def __eq__(self, other):
+        if isinstance(other, str):
+            # accept canonical names ('INT', 'TIMESTAMP', ...) in
+            # addition to the raw TDatumType int
+            other = T._NAMES_TO_VALUES.get(other, other)
         return other in self._matches
 
     def __ne__(self, other):
@@ -23,6 +27,30 @@ class DataType:
 
     def __hash__(self):
         return hash(tuple(self._matches))
+
+
+class TypeCode(str):
+    """A column type code: the canonical TDatumType name ('INT',
+    'TIMESTAMP', 'POLYGON', ...).
+
+    ``str``-based so ``cursor.description`` entries print and serialize
+    readably. Equality is widened so all of these hold::
+
+        desc.type_code == 'INT'            # the name itself
+        desc.type_code == TDatumType.INT   # raw thrift enum value
+        desc.type_code == heavydb.NUMBER   # module type objects
+        heavydb.NUMBER == desc.type_code   # (via DataType.__eq__)
+    """
+
+    def __eq__(self, other):
+        if isinstance(other, int) and not isinstance(other, bool):
+            return T._NAMES_TO_VALUES.get(str(self)) == other
+        return str.__eq__(self, other)
+
+    def __ne__(self, other):
+        return not (self == other)
+
+    __hash__ = str.__hash__
 
 
 Binary = memoryview

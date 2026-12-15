@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from itertools import islice
+
 import heavydb.thrift.ttypes as T
-from .exceptions import _translate_exception
+from .exceptions import _translate_exception, InterfaceError
 from ._parsers import _bind_parameters, _extract_description, _extract_col_vals
 
 
@@ -17,8 +19,13 @@ class Cursor:
         self._arraysize = 1
         self._result = None
         self._result_set = None
+        self._closed = False
         if connection:
             connection.register_runtime_udfs()
+
+    def _check_open(self):
+        if self._closed:
+            raise InterfaceError("cursor is closed")
 
     def __iter__(self):
         if self.result_set is None:
@@ -73,9 +80,14 @@ class Cursor:
         self._arraysize = value
 
     def close(self):
-        """Close this cursor."""
-        # TODO
-        pass
+        """Close this cursor and release its buffered result set.
+
+        After closing, the cursor is unusable: any subsequent
+        operation raises :class:`heavydb.InterfaceError` per PEP 249.
+        """
+        self._result = None
+        self._result_set = None
+        self._closed = True
 
     def execute(self, operation, parameters=None):
         """Execute a SQL statement.
@@ -105,6 +117,7 @@ class Cursor:
         [('RHAT', 100.0), ('IBM', 500.0)]
         """
 
+        self._check_open()
         # https://github.com/omnisci/pymapd/issues/263
         operation = operation.strip()
 
@@ -152,6 +165,11 @@ class Cursor:
 
     def fetchone(self):
         """Fetch a single row from the results set"""
+        self._check_open()
+        if self.result_set is None:
+            raise InterfaceError(
+                "no result set: call execute() before fetching"
+            )
         try:
             return next(self.result_set)
         except StopIteration:
@@ -159,12 +177,15 @@ class Cursor:
 
     def fetchmany(self, size=None):
         """Fetch ``size`` rows from the results set."""
+        self._check_open()
         if size is None:
             size = self.arraysize
-        results = [self.fetchone() for _ in range(size)]
-        return [x for x in results if x is not None]
+        if self.result_set is None:
+            return []
+        return list(islice(self.result_set, size))
 
     def fetchall(self):
+        self._check_open()
         return list(self)
 
     def setinputsizes(self, sizes):
