@@ -33,6 +33,7 @@ class TestConnect:
         conn.close()
         assert conn.closed == 1
 
+
     def test_commit_noop(self, con):
         result = con.commit()  # it worked
         assert result is None
@@ -72,6 +73,74 @@ class TestConnect:
                 protocol='http',
                 validate=False,
             )
+
+
+class TestConnectionLifecycle:
+    """Server-free lifecycle tests (mocked client + socket)."""
+
+    def test_close_broken_transport(self, mocker, mock_client):
+        """close() must not raise when the transport is already dead."""
+        from thrift.transport.TSocket import TTransportException
+
+        mocker.patch('heavydb.connection.TSocket')
+        mock_client.return_value.get_version.return_value = '5.0'
+        mock_client.return_value.disconnect.side_effect = (
+            TTransportException
+        )
+        conn = connect(
+            user='user',
+            password='pass',
+            host=heavydb_host,
+            dbname='heavyai',
+        )
+        conn._transport.close()  # sever the socket underneath us
+        conn.close()             # must not raise
+        assert conn.closed == 1
+        conn.close()             # idempotent second call
+        assert conn.closed == 1
+
+    def test_close_value_error(self, mocker, mock_client):
+        """close() must not raise on 'I/O operation on closed file'."""
+        mocker.patch('heavydb.connection.TSocket')
+        mock_client.return_value.get_version.return_value = '5.0'
+        mock_client.return_value.disconnect.side_effect = ValueError(
+            'I/O operation on closed file'
+        )
+        conn = connect(
+            user='user',
+            password='pass',
+            host=heavydb_host,
+            dbname='heavyai',
+        )
+        conn.close()
+        assert conn.closed == 1
+
+    def test_socket_timeout_binary(self, mocker, mock_client):
+        """socket_timeout kwarg is applied to the thrift socket (ms)."""
+        mock_socket = mocker.patch('heavydb.connection.TSocket')
+        mock_client.return_value.get_version.return_value = '5.0'
+        connect(
+            user='user',
+            password='pass',
+            host=heavydb_host,
+            dbname='heavyai',
+            socket_timeout=5000,
+        )
+        mock_socket.TSocket.return_value.setTimeout.assert_called_once_with(
+            5000
+        )
+
+    def test_socket_timeout_default_unset(self, mocker, mock_client):
+        """No timeout is applied unless requested."""
+        mock_socket = mocker.patch('heavydb.connection.TSocket')
+        mock_client.return_value.get_version.return_value = '5.0'
+        connect(
+            user='user',
+            password='pass',
+            host=heavydb_host,
+            dbname='heavyai',
+        )
+        mock_socket.TSocket.return_value.setTimeout.assert_not_called()
 
 
 class TestURI:

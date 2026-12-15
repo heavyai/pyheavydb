@@ -53,6 +53,7 @@ def connect(
     idpformusernamefield='username',
     idpformpasswordfield='password',
     idpsslverify=True,
+    socket_timeout=None,
 ):
     """
     Create a new Connection.
@@ -80,6 +81,11 @@ def connect(
         The HTML form ID for the password, defaults to 'password'.
     idpsslverify: str
         Enable / disable certificate checking, defaults to True.
+    socket_timeout: int, optional
+        Socket timeout in milliseconds, applied to both connect and
+        read/write operations (thrift ``setTimeout`` semantics). By
+        default no timeout is set and socket operations block
+        indefinitely.
 
     Returns
     -------
@@ -120,6 +126,7 @@ def connect(
         idpformusernamefield=idpformusernamefield,
         idpformpasswordfield=idpformpasswordfield,
         idpsslverify=idpsslverify,
+        socket_timeout=socket_timeout,
     )
 
 
@@ -190,6 +197,7 @@ class Connection:
         idpformusernamefield='username',
         idpformpasswordfield='password',
         idpsslverify=True,
+        socket_timeout=None,
     ):
 
         self.sessionid = None
@@ -241,6 +249,8 @@ class Connection:
             transport = THttpClient.THttpClient("{}:{}".format(host, port))
             proto = TJSONProtocol.TJSONProtocol(transport)
             socket = None
+            if socket_timeout is not None:
+                transport.setTimeout(socket_timeout)
         elif protocol == "binary":
             if any([bin_cert_validate is not None, bin_ca_certs]):
                 if TSSLBase._has_ssl_context: # Check version of Python is 
@@ -267,6 +277,8 @@ class Connection:
                     )
             else:
                 socket = TSocket.TSocket(host, port)
+            if socket_timeout is not None:
+                socket.setTimeout(socket_timeout)
             transport = TTransport.TBufferedTransport(socket)
             proto = TBinaryProtocol.TBinaryProtocolAccelerated(transport)
         else:
@@ -370,7 +382,8 @@ class Connection:
         if not self.sessionid and not self._closed:
             try:
                 self._client.disconnect(self._session)
-            except (TDBException, AttributeError, TypeError):
+            except (TDBException, AttributeError, TypeError,
+                    TTransportException, ValueError):
                 pass
         self._closed = 1
         self._rbc = None
